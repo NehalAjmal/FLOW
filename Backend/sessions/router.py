@@ -17,7 +17,7 @@ from db_models.session import Session as SessionModel
 from llm.client import get_gemini_client, get_model_name
 from llm.prompts import stuck_prompt
 from .schemas import CameraMetrics, ActivityCategoryRequest, StuckRequest, StuckResponse, StuckSuggestion
-from . import service
+from . import service, lifecycle
 from insights.service import learned_cycle
 
 router = APIRouter()
@@ -53,6 +53,7 @@ class SessionStartRequest(BaseModel):
 class SessionStartResponse(BaseModel):
     session_id: str
     message: str
+    started_at: Optional[str] = None
 
 
 class SignalRequest(ActivityCategoryRequest):
@@ -73,6 +74,9 @@ class InterventionResponse(BaseModel):
 class SessionEndRequest(BaseModel):
     session_id: str
     self_rated_quality: Optional[int] = None  # 1-5
+
+class SessionExtendRequest(BaseModel):
+    minutes: int = Field(strict=True, ge=1, le=120)
 
 
 # ── Endpoints ──────────────────────────────────────────────────────────────────
@@ -95,9 +99,13 @@ def start_session(
     )
     return SessionStartResponse(
         session_id=session.id,
-        message="Session started. Agent should begin sending signals."
+        message="Session started. Agent should begin sending signals.",
+        started_at=(
+            lifecycle.aware(session.start_time).isoformat()
+            if session.start_time
+            else None
+        ),
     )
-
 
 @router.post("/signal")
 def receive_signal(
@@ -274,7 +282,6 @@ def get_recent_intentions(
 # ── Stuck endpoint (Gemini AI) — was already here ─────────────────────────────
 
 @router.post("/stuck", response_model=StuckResponse)
-@router.post("/{session_id}/stuck", response_model=StuckResponse)
 async def get_stuck_suggestions(
     payload: StuckRequest,
     current_user: User = Depends(get_current_user),
@@ -285,18 +292,25 @@ async def get_stuck_suggestions(
     Makes a live Gemini API call with full session context.
     Requires user auth and active 'llm' consent grant.
     """
-    from settings_app.service import feature_allowed
-    if not feature_allowed(db, current_user.id, "llm"):    # consent AND the Settings switch
+    from consent.service import lock_consent_owner, has_consent
+    from db_models.user_settings import UserSettings
+    lock_consent_owner(db, current_user.id)
+    settings = (db.query(UserSettings).filter_by(user_id=current_user.id)
+                .populate_existing().with_for_update().first())
+    if not has_consent(db, current_user.id, "llm", lock=True) or (settings is not None and not settings.llm_enabled):    # consent AND the Settings switch
         raise HTTPException(
             status_code=403,
             detail="llm_consent_required",
         )
 
-    if payload.session_id:
-        service.verify_session_ownership(db, payload.session_id, current_user.id)
+    service.verify_session_ownership(db, payload.session_id, current_user.id)
+    row = (db.query(SessionModel).filter_by(id=payload.session_id)
+           .populate_existing().with_for_update().first())
+    if row is None or row.end_time is not None or row.paused_at is not None:
+        raise HTTPException(status_code=409, detail="Session is not running")
 
     prompt = stuck_prompt(
-        task_declared=payload.task_declared,
+        task_declared="Current focus task",
         difficulty=payload.difficulty,
         stuck_duration_minutes=payload.stuck_duration_minutes,
         active_window=payload.app_category,
@@ -326,4 +340,85 @@ async def get_stuck_suggestions(
     except json.JSONDecodeError:
         raise HTTPException(status_code=500, detail="AI response could not be parsed.")
     except Exception as e:
-        raise HTTPException(status_code=503, detail=f"AI service temporarily unavailable: {str(e)}")
+        raise HTTPException(status_code=503, detail="AI service temporarily unavailable")
+
+
+# ── Persistent session lifecycle ────────────────────────
+
+@router.get("/active")
+def get_active_session(
+    db: DBSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    session = lifecycle.get_active_session(
+        db=db,
+        user_id=current_user.id,
+    )
+
+    if session is None:
+        return {"session_id": None}
+
+    return lifecycle.active_payload(session)
+
+
+@router.post("/{session_id}/pause")
+def pause_session(
+    session_id: str,
+    db: DBSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return lifecycle.pause_session(
+        db=db,
+        session_id=session_id,
+        user_id=current_user.id,
+    )
+
+
+@router.post("/{session_id}/resume")
+def resume_session(
+    session_id: str,
+    db: DBSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return lifecycle.resume_session(
+        db=db,
+        session_id=session_id,
+        user_id=current_user.id,
+    )
+
+
+@router.post("/{session_id}/extend")
+def extend_session(
+    session_id: str,
+    payload: SessionExtendRequest,
+    db: DBSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return lifecycle.extend_session(
+        db=db,
+        session_id=session_id,
+        user_id=current_user.id,
+        minutes=payload.minutes,
+    )
+
+
+@router.post("/{session_id}/stuck", response_model=StuckResponse)
+async def get_stuck_by_id(
+    session_id: str,
+    payload: Optional[StuckRequest] = None,
+    current_user: User = Depends(get_current_user),
+    db: DBSession = Depends(get_db),
+):
+    service.verify_session_ownership(db, session_id, current_user.id)
+    if payload is not None and payload.session_id != session_id:
+        raise HTTPException(status_code=400, detail="Session ID mismatch")
+    if payload is None:
+        row = db.get(SessionModel, session_id)
+        payload = StuckRequest(
+            session_id=session_id,
+            task_declared="Current focus task",
+            difficulty=row.declared_difficulty or "moderate",
+            stuck_duration_minutes=0,
+            session_duration_minutes=lifecycle.elapsed_seconds(row) // 60,
+        )
+    return await get_stuck_suggestions(payload, current_user, db)

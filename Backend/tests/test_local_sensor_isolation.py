@@ -1,4 +1,4 @@
-
+from consent.service import set_user_consent
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -60,6 +60,8 @@ def environment(monkeypatch):
         users[user_id] = user
 
     db.commit()
+    set_user_consent(db, USER_A, "behavior", True)
+    set_user_consent(db, USER_B, "behavior", True)
 
     for session_id, user_id in [
         (SESSION_A, USER_A),

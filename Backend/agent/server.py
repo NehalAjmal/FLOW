@@ -32,9 +32,12 @@ class Sensors:
                 self.camera = FatigueService()
             self.camera.start()
         elif self.camera is not None:
-            if not self.camera.stop():
-                raise RuntimeError('Camera did not stop')
-            self.camera = None
+            if self.camera.stop():
+                self.camera = None
+            # Retain a stopping worker; it cannot publish or restart until exit.
+
+    def camera_active(self):
+        return self.camera is not None and self.camera.is_active()
 
     def stop(self):
         try:
@@ -83,7 +86,8 @@ class AgentServer:
         paired = self.owner is ws
         await self.send(ws, dict(type='status', paired=paired,
             behavior_on=paired and self.session is not None,
-            camera_on=paired and self.camera_on,
+            camera_on=paired and self.camera_on and (self.sensors.camera_active()
+                if hasattr(self.sensors, "camera_active") else True),
             app_category=DISPLAY.get(self.category,'other') if paired else None,
             version='1.1', session_id=self.session if paired else None))
 

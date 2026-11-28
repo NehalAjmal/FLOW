@@ -97,6 +97,24 @@ def create_tables():
 
     engine = create_engine(DATABASE_URL)
     Base.metadata.create_all(bind=engine)
+
+    from migrations.add_session_lifecycle_columns import (
+        run as migrate_session_lifecycle,
+    )
+
+    from migrations.add_ultradian_pause_offset import (
+        run as migrate_ultradian_offset,
+    )
+
+    migrate_session_lifecycle(engine)
+    migrate_ultradian_offset(engine)
+
+    from migrations.add_break_ultradian_snapshot import (
+    run as migrate_break_snapshot,
+)
+
+    migrate_break_snapshot(engine)
+
     engine.dispose()
     print("   All tables created (or already exist)")
 

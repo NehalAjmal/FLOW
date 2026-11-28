@@ -8,6 +8,7 @@ import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
+from ml_models.fatigue_window import FatigueWindow
 from ml_models.rppg import PulseEstimator, forehead_roi_mean
 
 
@@ -24,6 +25,7 @@ class FatigueService:
         self._lifecycle = threading.Lock()
         self._stop = threading.Event()
         self._updated = 0.0
+        self._frame_at = None
         self.pulse = PulseEstimator()
 
         # eye landmarks
@@ -35,7 +37,7 @@ class FatigueService:
         self.ear_history = []
         self.calibration_frames = 50
 
-        self.closed_frames = 0
+        self.window = FatigueWindow()
         self.fatigue_score = 0.0
 
     # ─────────────────────────────
@@ -82,7 +84,7 @@ class FatigueService:
             self._clear()
             self.baseline_ear = None
             self.ear_history = []
-            self.closed_frames = 0
+            self.window.reset()
             self.fatigue_score = 0.0
             self.pulse = PulseEstimator()
             self._stop.clear()
@@ -90,10 +92,12 @@ class FatigueService:
             self.thread = threading.Thread(target=self._run, daemon=True)
             self.thread.start()
 
-    def _clear(self):
+    def _clear(self, *, frame=True):
         with self._lock:
             self.state = {}
             self._updated = 0.0
+            if frame:
+                self._frame_at = None
 
     def stop(self):
         with self._lifecycle:
@@ -103,6 +107,12 @@ class FatigueService:
             if self.thread:
                 self.thread.join(timeout=3)
             return not (self.thread and self.thread.is_alive())
+
+    def is_active(self):
+        with self._lock:
+            return bool(self.running and not self._stop.is_set() and self.thread
+                        and self.thread.is_alive() and self._frame_at is not None
+                        and time.monotonic() - self._frame_at <= 2)
 
     def get_state(self):
         with self._lock:
@@ -122,15 +132,19 @@ class FatigueService:
                 ret, frame = self.cap.read()
                 if not ret:
                     self._clear()
-                    self.closed_frames = 0
+                    self.window.reset()
+                    self.fatigue_score = 0.0
                     self.pulse = PulseEstimator()
                     self._stop.wait(0.1)
                     continue
+                with self._lock:
+                    self._frame_at = time.monotonic()
                 rgb = cv2.cvtColor(cv2.flip(frame, 1), cv2.COLOR_BGR2RGB)
                 result = self.detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
                 if not result.face_landmarks:
-                    self._clear()
-                    self.closed_frames = 0
+                    self._clear(frame=False)
+                    self.window.reset()
+                    self.fatigue_score = 0.0
                     self.pulse = PulseEstimator()
                     self._stop.wait(0.03)
                     continue
@@ -138,8 +152,9 @@ class FatigueService:
                 h, w = frame.shape[:2]
                 ear = float((self._compute_ear(self._get_points(face, self.LEFT_EYE, w, h)) + self._compute_ear(self._get_points(face, self.RIGHT_EYE, w, h))) / 2)
                 if not np.isfinite(ear) or not 0 < ear <= 1:
-                    self._clear()
-                    self.closed_frames = 0
+                    self._clear(frame=False)
+                    self.window.reset()
+                    self.fatigue_score = 0.0
                     self.pulse = PulseEstimator()
                     continue
                 if self.baseline_ear is None:
@@ -154,15 +169,7 @@ class FatigueService:
                 if np.isfinite(green):
                     self.pulse.add_sample(green)
                 self.pulse.estimate()
-                if ear / self.baseline_ear < 0.75:
-                    self.closed_frames += 1
-                else:
-                    if self.closed_frames > 15:
-                        self.fatigue_score += 0.1
-                    self.closed_frames = 0
-                if self.closed_frames > 20:
-                    self.fatigue_score += 0.02
-                self.fatigue_score = min(self.fatigue_score * 0.98, 1.0)
+                self.fatigue_score = self.window.update(ear / self.baseline_ear, time.monotonic())
                 bpm = self.pulse.bpm
                 confidence = self.pulse.confidence
                 valid_hr = bpm is not None and np.isfinite(bpm) and np.isfinite(confidence) and 0.15 <= confidence <= 1 and 42 <= bpm <= 200

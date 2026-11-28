@@ -26,14 +26,29 @@ def _aware(dt: Optional[datetime]) -> Optional[datetime]:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def get_settings(db: DBSession, user_id: str) -> UserSettings:
-    """Return the user's settings row, creating it with defaults the first time."""
+def get_settings(
+    db: DBSession,
+    user_id: str,
+    *,
+    commit: bool = True,
+) -> UserSettings:
+
     row = db.get(UserSettings, user_id)
+
     if row is None:
-        row = UserSettings(user_id=user_id, timezone="UTC")
+        row = UserSettings(
+            user_id=user_id,
+            timezone="UTC",
+        )
+
         db.add(row)
-        db.commit()
-        db.refresh(row)
+
+        if commit:
+            db.commit()
+            db.refresh(row)
+        else:
+            db.flush()
+
     return row
 
 
@@ -62,8 +77,15 @@ def latest_prompt(db: DBSession, user_id: str) -> Optional[Intervention]:
     )
 
 
-def gate_for_user(db: DBSession, user_id: str, now: datetime) -> GateResult:
-    s = get_settings(db, user_id)
+def gate_for_user(
+    db: DBSession,
+    user_id: str,
+    now: datetime,
+    *,
+    commit: bool = True,
+) -> GateResult:
+
+    s = get_settings(db, user_id, commit=commit)
     quiet = (s.quiet_start, s.quiet_end) if s.quiet_start and s.quiet_end else None
     last = latest_prompt(db, user_id)
     snoozed_until = _aware(last.snooze_until) if last and last.response == "snoozed" else None
@@ -79,6 +101,7 @@ def gate_for_user(db: DBSession, user_id: str, now: datetime) -> GateResult:
     )
 
 
+
 def record_intervention(
     db: DBSession,
     session: Session,
@@ -87,6 +110,8 @@ def record_intervention(
     focus_score: Optional[float],
     now: datetime,
     explanation: Optional[dict] = None,
+    *,
+    commit: bool = True,
 ) -> Intervention:
 
     """Persist a prompt and its original decision evidence."""
@@ -109,10 +134,14 @@ def record_intervention(
         session.interventions_total or 0
     ) + 1
 
-    db.commit()
-    db.refresh(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()
 
     return row
+
 # ── Task 2: responses ─────────────────────────────────────
 
 RESPONSES = {"accepted", "dismissed", "snoozed"}

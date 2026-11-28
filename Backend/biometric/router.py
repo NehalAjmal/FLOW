@@ -10,6 +10,8 @@ from .schemas import BiometricIngestRequest, BiometricIngestResponse, LatestBiom
 
 from sessions.service import verify_session_ownership, current_camera
 from settings_app.service import feature_allowed
+from consent.service import lock_consent_owner, has_consent
+from db_models.session import Session as FocusSession
 
 router = APIRouter()
 
@@ -57,7 +59,17 @@ def ingest_biometric(
     Receive a biometric reading from Apple Watch, rPPG, or the ML engine.
     Stores it in the DB and returns the computed fatigue signal.
     """
-    session = verify_session_ownership(db, payload.session_id, current_user.id)
+    lock_consent_owner(db, current_user.id)
+    session = (db.query(FocusSession).filter_by(id=payload.session_id)
+               .populate_existing().with_for_update().first())
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    if session.user_id != current_user.id:
+        raise HTTPException(403, "Access denied")
+    if not has_consent(db, current_user.id, "behavior", lock=True):
+        raise HTTPException(403, "Behavioral consent required")
+    if session.paused_at is not None:
+        raise HTTPException(409, "Session is paused")
     if session.end_time is not None:
         raise HTTPException(409, "Session ended")
     if (payload.source != "apple_watch" or payload.ear_value is not None) and not feature_allowed(db, current_user.id, "camera"):

@@ -17,6 +17,10 @@ class Break(Base):
     taken:        Mapped[bool]               = mapped_column(Boolean, nullable=False, default=False)
     taken_at:     Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     duration_actual_min: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    ultradian_elapsed_at_start: Mapped[Optional[int]] = mapped_column(
+    Integer,
+    nullable=True,
+)
 
     # Layer A — behavioural state before the break
     switches_before:   Mapped[Optional[float]] = mapped_column(Float, nullable=True)

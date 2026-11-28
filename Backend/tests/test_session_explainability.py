@@ -1,3 +1,4 @@
+from consent.service import set_user_consent
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -65,6 +66,7 @@ def db(monkeypatch):
     )
 
     database.commit()
+    set_user_consent(database, USER_ID, "behavior", True)
 
     database.add(
         Session(
@@ -130,6 +132,14 @@ def prepare_live(
     biometric=0.80,
 ):
     session = db.get(Session, SESSION_ID)
+
+    # Session timing now uses the persisted start time.
+    session.start_time = (
+        NOW - timedelta(minutes=elapsed_minutes)
+    )
+
+    db.commit()
+    db.refresh(session)
 
     live = service._rehydrate_live(
         db,

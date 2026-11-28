@@ -2,6 +2,15 @@ from typing import Optional
 from datetime import datetime, timezone
 from sqlalchemy.orm import Session as DBSession
 
+from fastapi import HTTPException
+import time
+
+from sessions.lifecycle import (
+    elapsed_seconds,
+    ultradian_elapsed_seconds,
+    current_ultradian_seconds,
+)
+
 from db_models.user import User
 from db_models.session import Session
 from db_models.biometric import BiometricReading
@@ -24,6 +33,7 @@ from db_models.breaks import Break
 
 from sessions.schemas import CameraMetrics
 from settings_app.service import feature_allowed
+from consent.service import has_consent, lock_consent_owner
 
 _live_sessions: dict = {}
 
@@ -106,12 +116,23 @@ def _latest_hr_hrv(db: DBSession, session_id: str):
 
 def current_camera(db, session):
     live = _live_sessions.get(session.id, {})
-    if session.end_time is not None or not feature_allowed(db, session.user_id, "camera"):
+
+    if (
+        session.end_time is not None
+        or session.paused_at is not None
+        or not feature_allowed(
+            db, session.user_id, "camera"
+        )
+    ):
         live.pop("camera", None)
+        live.pop("camera_at", None)
         return {}
+
     at = live.get("camera_at")
+
     if at is None or (_utcnow() - at).total_seconds() > 60:
         return {}
+
     return live.get("camera", {})
 
 
@@ -124,6 +145,34 @@ def start_session(
     declared_difficulty: str,
     planned_duration_min: int,
 ):
+
+    owner = lock_consent_owner(db, user_id)
+
+    if owner is None:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found",
+        )
+
+    if not has_consent(db, user_id, "behavior", lock=True):
+        raise HTTPException(status_code=403, detail="Behavioral consent required")
+
+    existing = (
+        db.query(Session)
+        .filter(
+            Session.user_id == user_id,
+            Session.end_time.is_(None),
+        )
+        .with_for_update()
+        .first()
+    )
+
+    if existing is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="An active session already exists",
+        )
+
     session = Session(
         user_id=user_id,
         task_description=task_description,
@@ -134,7 +183,7 @@ def start_session(
     )
 
     db.add(session)
-    db.commit()
+    db.flush()
     db.refresh(session)
 
     params = _learned_params(db, user_id)
@@ -160,6 +209,7 @@ def start_session(
         "trough_minute": int(params.get("trough_minute") or DEFAULT_TROUGH_MINUTE),
     }
 
+    db.commit()
     return session
 
 
@@ -176,6 +226,32 @@ def verify_session_ownership(db: DBSession, session_id: str, user_id: str) -> Se
         raise HTTPException(status_code=403, detail="Forbidden: You do not own this session")
     return session
 
+def _sync_ultradian_clock(
+    db,
+    session,
+    live,
+    now=None,
+    *,
+    lock=False,
+):
+    """
+    Synchronize the in-memory ML engine with
+    persistent session lifecycle data.
+    """
+    now = now or _utcnow()
+
+    cycle_seconds = current_ultradian_seconds(
+        db,
+        session,
+        now=now,
+        lock=lock,
+    )
+
+    engine = live["engines"]["ultradian"]
+
+    engine.start_time = time.time() - cycle_seconds
+
+    return cycle_seconds
 
 def _rehydrate_live(db: DBSession, session: Session) -> dict:
     """
@@ -191,17 +267,10 @@ def _rehydrate_live(db: DBSession, session: Session) -> dict:
         threshold=params.get("adaptive_threshold")
     )
     start = _as_aware_utc(session.start_time) or _utcnow()
-    # Resume the ultradian clock from the last break's end, or the session start
-    last_break = (
-        db.query(Break)
-        .filter(Break.session_id == session.id, Break.ended_at.isnot(None))
-        .order_by(Break.ended_at.desc())
-        .first()
-    )
-    clock_from = _as_aware_utc(last_break.ended_at) if last_break else start
-    engines["ultradian"] = UltradianEngine(cycle_minutes=cycle_minutes)
-    engines["ultradian"].start_time = clock_from.timestamp()
 
+    engines["ultradian"] = UltradianEngine(
+    cycle_minutes=cycle_minutes
+)
     live = {
         "state": "deep_work",
         "focus_score": 75.0,
@@ -214,7 +283,15 @@ def _rehydrate_live(db: DBSession, session: Session) -> dict:
         "trough_minute": int(params.get("trough_minute") or DEFAULT_TROUGH_MINUTE),
         "rehydrated": True,
     }
+    _sync_ultradian_clock(
+        db,
+        session,
+        live,
+        now=_utcnow(),
+    )
+
     _live_sessions[session.id] = live
+
     return live
 
 
@@ -232,16 +309,34 @@ def ingest_signal(
     camera: Optional[CameraMetrics] = None,
 ):
     active_window = normalize_category(active_window)
-    live = _live_sessions.get(session_id)
 
-    # ── DB SESSION ───────────────────────────
-    session = db.query(Session).filter(Session.id == session_id).first()
+    # Match the user -> session lock order used by end_session.
+    owner_id = db.query(Session.user_id).filter(Session.id == session_id).scalar()
+    if owner_id is None or lock_consent_owner(db, owner_id) is None:
+        return None
+    session = (
+        db.query(Session)
+        .filter(Session.id == session_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
     if not session:
         return None  # truly unknown session → router returns 404
 
     if session.end_time is not None:
         # Session already ended — ignore stale agent ticks (agent exits on 404)
         return None
+
+    if not has_consent(db, session.user_id, "behavior", lock=True):
+        raise HTTPException(status_code=403, detail="Behavioral consent required")
+
+    if session.paused_at is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Session is paused",
+        )
+    live = _live_sessions.get(session_id)
 
     if not live:
         # Server restarted mid-session: rebuild state instead of erroring out
@@ -253,9 +348,10 @@ def ingest_signal(
     fatigue = live["camera"].get("fatigue_score")
 
     # ── TIME CALCULATION ─────────────────────
-    session_minutes = int(
-        (_utcnow() - live["session_start"]).total_seconds() / 60
-    )
+    session_minutes = elapsed_seconds(
+        session,
+        now=_utcnow(),
+    ) // 60
 
     kpm = keystroke_count * 2
 
@@ -275,6 +371,14 @@ def ingest_signal(
             idle_seconds=idle_seconds,
             declared_difficulty=session.declared_difficulty or "moderate",
         )
+        _sync_ultradian_clock(
+            db,
+            session,
+            live,
+            now=_utcnow(),
+            lock=True,
+        )
+
         ultradian = engines["ultradian"].compute()
 
 
@@ -363,7 +467,12 @@ def ingest_signal(
     live["gate_reason"] = None
     if candidate and not live["intervention"]:
         now = _utcnow()
-        gate = gate_for_user(db, live["user_id"], now)
+        gate = gate_for_user(
+            db,
+            live["user_id"],
+            now,
+            commit=False,
+        )
         if gate.allowed:
 
             explanation = build_explanation(
@@ -390,6 +499,7 @@ def ingest_signal(
                 focus_score=new_score,
                 now=now,
                 explanation=explanation,
+                commit=False
             )
 
             live["intervention"] = {
@@ -428,6 +538,13 @@ def ingest_signal(
     db.commit()
 
     return live
+
+def invalidate_user_live(user_id: str) -> None:
+    """Discard local derived state, including camera and intervention caches."""
+    for sid, live in list(_live_sessions.items()):
+        if live.get("user_id") == user_id:
+            _live_sessions.pop(sid, None)
+
 
 def drop_live_session(session_id: str) -> None:
     """Forget server-side session state; hardware belongs to the client."""
@@ -500,6 +617,51 @@ def handle_intervention_response(
     }
 
 # ── GET STATUS ─────────────────────────
+def _status_ultradian_pressure(
+    db,
+    session,
+    live=None,
+):
+    """
+    Calculate status pressure from persistent clock data
+    without mutating the live ML engine.
+    """
+    cycle_seconds = current_ultradian_seconds(
+        db,
+        session,
+        now=_utcnow(),
+    )
+
+    engines = (live or {}).get("engines") or {}
+    engine = engines.get("ultradian")
+
+    if engine is not None:
+        cycle_duration = engine.cycle_seconds
+
+    else:
+        params = _learned_params(
+            db,
+            session.user_id,
+        )
+
+        cycle_minutes = int(
+            params.get("ultradian_cycle_minutes")
+            or params.get("ultradian_period")
+            or DEFAULT_ULTRADIAN_CYCLE
+        )
+
+        cycle_duration = cycle_minutes * 60
+
+    if cycle_duration <= 0:
+        cycle_duration = DEFAULT_ULTRADIAN_CYCLE * 60
+
+    return round(
+        min(
+            1.0,
+            max(0.0, cycle_seconds / cycle_duration),
+        ),
+        3,
+    )
 
 def get_session_status(db: DBSession, session_id: str):
     """
@@ -510,6 +672,39 @@ def get_session_status(db: DBSession, session_id: str):
     if not session:
         return None
 
+    if session.end_time is not None:
+        return None
+
+    if session.paused_at is not None:
+        log = session.signal_log or []
+        latest = log[-1] if log else {}
+
+        return {
+            "state": "paused",
+            "paused": True,
+            "paused_at": _as_aware_utc(
+                session.paused_at
+            ).isoformat(),
+            "paused_seconds": session.paused_seconds or 0,
+            "focus_score": latest.get("score"),
+            "signals": {
+                "behavioral": None,
+                "ultradian": _status_ultradian_pressure(
+                    db,
+                    session,
+                ),
+                "biometric": None,
+                "ear": None,
+            },
+            "heart_rate_bpm": None,
+            "intervention": None,
+            "adaptive_threshold": get_threshold(
+                db,
+                session.user_id,
+            ),
+            "minutes_to_trough": None,
+        }
+
     live = _live_sessions.get(session_id)
     fatigue = current_camera(db, session)
 
@@ -517,8 +712,10 @@ def get_session_status(db: DBSession, session_id: str):
         """Minutes until the session's learned trough, or None when unknown."""
         if not live:
             return None
-        start = _as_aware_utc(session.start_time) or live["session_start"]
-        elapsed = int((_utcnow() - start).total_seconds() / 60)
+        elapsed = elapsed_seconds(
+            session,
+            now=_utcnow(),
+        ) // 60
         return max(0, live["trough_minute"] - elapsed)
 
     if not live:
@@ -530,7 +727,10 @@ def get_session_status(db: DBSession, session_id: str):
             "focus_score": round(log[-1]["score"], 1) if log and log[-1].get("score") is not None else None,
             "signals": {
                 "behavioral": None,
-                "ultradian": None,
+                "ultradian": _status_ultradian_pressure(
+                    db,
+                    session,
+                ),
                 "biometric": fatigue.get("fatigue_score"),
                 "ear": min(1.0, fatigue["ear"] * 3) if fatigue.get("ear") is not None else None,
             },
@@ -549,7 +749,11 @@ def get_session_status(db: DBSession, session_id: str):
         "focus_score": round(live["focus_score"], 1) if live.get("focus_score") is not None else None,
         "signals": {
             "behavioral": min(1.0, live.get("keystrokes_per_min", 0) / 40),
-            "ultradian": engines["ultradian"].compute() if engines else None,
+            "ultradian": _status_ultradian_pressure(
+                db,
+                session,
+                live,
+            ),
             "biometric": fatigue.get("fatigue_score"),
             "ear": min(1.0, fatigue["ear"] * 3) if fatigue.get("ear") is not None else None,
         },
@@ -591,61 +795,203 @@ def _prepare_learning_data(signal_log):
 
 # ── END SESSION ─────────────────────────
 
+
+# ── END SESSION ─────────────────────────
+
+def _ended_session_payload(db, session, patterns):
+    """Build a response without changing persistent session data."""
+
+    log = session.signal_log or []
+
+    break_summary = breaks_service.summary(
+        db,
+        session.id,
+    )
+
+    return {
+        "session_id": session.id,
+        "focus_score": session.focus_score,
+        "actual_duration_min": session.actual_duration_min,
+        "events": log[:20],
+        "patterns": patterns or {},
+        "started_at": (
+            _as_aware_utc(session.start_time).isoformat()
+            if session.start_time
+            else None
+        ),
+        "ended_at": (
+            _as_aware_utc(session.end_time).isoformat()
+            if session.end_time
+            else None
+        ),
+        "focus_minutes": session.actual_duration_min,
+        "planned_minutes": session.planned_duration_min,
+        "demand": session.declared_difficulty,
+        "task_text": session.task_description,
+        "paused_seconds": session.paused_seconds or 0,
+        "breaks_suggested": break_summary["suggested"],
+        "breaks_taken": break_summary["taken"],
+        "replay_ready": bool(log),
+        "learned_updates": session.learned_updates,
+    }
+
 def end_session(
     db: DBSession,
     session_id: str,
     self_rated_quality: Optional[int] = None,
 ):
-    session = db.query(Session).filter(Session.id == session_id).first()
-    if not session:
+    # Read the owner ID without modifying the session.
+    owner_id = (
+        db.query(Session.user_id)
+        .filter(Session.id == session_id)
+        .scalar()
+    )
+
+    if owner_id is None:
         return {"error": "not found"}
 
-    session.end_time = _utcnow()
-    session.self_rated_quality = self_rated_quality
+    try:
+        # Lock user first, matching start_session's lock order.
+        user = (
+            db.query(User)
+            .filter(User.id == owner_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
 
-    running = breaks_service.active_break(db, session_id)
-    if running is not None:            # session ended mid-break: close the break too
-        breaks_service.end_break(db, running, None, session.end_time)
+        session = (
+            db.query(Session)
+            .filter(Session.id == session_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
 
-    log = session.signal_log or []
-    scores = [entry.get("score", 75) for entry in log]
+        if session is None:
+            db.rollback()
+            return {"error": "not found"}
 
-    session.focus_score = int(sum(scores) / len(scores)) if scores else 75
+        previous_model = (
+            user.pattern_model or {}
+            if user is not None
+            else {}
+        )
 
-    if session.actual_duration_min is None and session.start_time:
-        start = _as_aware_utc(session.start_time)
-        session.actual_duration_min = max(0, int((session.end_time - start).total_seconds() / 60))
+        # Idempotency: never end or train the same session twice.
+        if session.end_time is not None:
+            result = _ended_session_payload(
+                db,
+                session,
+                previous_model,
+            )
 
-    db.commit()
+            db.commit()
+            _live_sessions.pop(session_id, None)
 
+            return result
+
+        now = _utcnow()
+
+        # Close an active break BEFORE marking the session ended.
+        running = breaks_service.active_break(
+            db,
+            session_id,
+            lock=True,
+        )
+
+        if running is not None:
+            breaks_service.end_break(
+                db,
+                running,
+                None,
+                now,
+                commit=False,
+            )
+
+        # Finalize any ongoing pause.
+        if session.paused_at is not None:
+            pause_duration = max(
+                0,
+                int(
+                    (
+                        now - _as_aware_utc(session.paused_at)
+                    ).total_seconds()
+                ),
+            )
+
+            session.paused_seconds = (
+                (session.paused_seconds or 0)
+                + pause_duration
+            )
+
+            session.paused_at = None
+
+        session.end_time = now
+        session.self_rated_quality = self_rated_quality
+
+        log = session.signal_log or []
+
+        scores = [
+            entry.get("score", 75)
+            for entry in log
+        ]
+
+        session.focus_score = (
+            int(sum(scores) / len(scores))
+            if scores
+            else 75
+        )
+
+        if session.actual_duration_min is None and session.start_time:
+            session.actual_duration_min = (
+                elapsed_seconds(session) // 60
+            )
+
+        # Learn once, within the same transaction as session ending.
+        learning_data = _prepare_learning_data(log)
+
+        learner = PatternLearner()
+
+        patterns = learner.update(
+            previous_model,
+            learning_data,
+        )
+
+        if user is not None:
+            user.pattern_model = patterns
+
+        params = patterns.get("parameters", {}) or {}
+
+        session.learned_updates = {
+            "ultradian_cycle_minutes": params.get(
+                "ultradian_cycle_minutes"
+            ),
+            "trough_minute": params.get("trough_minute"),
+            "sessions_in_model": len(
+                params.get("_session_lengths") or []
+            ),
+            "trough_samples": len(
+                params.get("_trough_history") or []
+            ),
+        }
+
+        db.flush()
+        db.refresh(session)
+
+        result = _ended_session_payload(
+            db,
+            session,
+            patterns,
+        )
+        # One commit for session, break and personalized learning.
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    # Clear live state only after successful persistence.
     _live_sessions.pop(session_id, None)
 
-    # ── PATTERN LEARNING (per-user, stateless) ─────────
-    learning_data = _prepare_learning_data(log)
-    user = db.query(User).filter(User.id == session.user_id).first()
-    learner = PatternLearner()
-    previous_model = user.pattern_model if user else {}
-    patterns = learner.update(previous_model, learning_data)
-
-    if user:
-        user.pattern_model = patterns
-    params = patterns.get("parameters", {}) or {}
-    session.learned_updates = {          # shown as "What FLOW learned" on the replay screen
-        "ultradian_cycle_minutes": params.get("ultradian_cycle_minutes"),
-        "trough_minute": params.get("trough_minute"),
-        "sessions_in_model": len(params.get("_session_lengths") or []),
-        "trough_samples": len(params.get("_trough_history") or []),
-    }
-    db.commit()
-
-    print(f" learned patterns for session {session_id[:8]}: "
-          f"trough={patterns.get('parameters', {}).get('trough_minute')} min, "
-          f"cycle={patterns.get('parameters', {}).get('ultradian_cycle_minutes')} min")
-
-    return {
-        "session_id": session_id,
-        "focus_score": session.focus_score,
-        "actual_duration_min": session.actual_duration_min,
-        "events": log[:20],
-        "patterns": patterns
-    }
+    return result
