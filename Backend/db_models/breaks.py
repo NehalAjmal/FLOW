@@ -17,6 +17,10 @@ class Break(Base):
     taken:        Mapped[bool]               = mapped_column(Boolean, nullable=False, default=False)
     taken_at:     Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     duration_actual_min: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    ultradian_elapsed_at_start: Mapped[Optional[int]] = mapped_column(
+    Integer,
+    nullable=True,
+)
 
     # Layer A — behavioural state before the break
     switches_before:   Mapped[Optional[float]] = mapped_column(Float, nullable=True)
@@ -27,6 +31,12 @@ class Break(Base):
     keystrokes_after: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
 
     restoration_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # 0-1
+
+    # Added for Task 3 (break tracking). Existing databases: run migrations/add_break_columns.py
+    ended_at:           Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    intervention_id:    Mapped[Optional[str]]      = mapped_column(String(36), nullable=True)
+    resumption_lag_sec: Mapped[Optional[float]]    = mapped_column(Float, nullable=True)
+    resumption_source:  Mapped[Optional[str]]      = mapped_column(String(10), nullable=True)  # agent | log
 
     # Relationships
     session: Mapped["Session"] = relationship("Session", back_populates="breaks")
