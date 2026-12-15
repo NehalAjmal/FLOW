@@ -61,3 +61,6 @@ dist/
 study_outbox.jsonl
 study_sent.json
 flow.db
+
+beta/launcher/FLOW.exe
+beta/launcher/icon.ico
