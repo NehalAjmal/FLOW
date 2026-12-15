@@ -3,10 +3,16 @@
 
 import json
 import random
+import sys
 from typing import List
 from pathlib import Path
 
-_INTERVENTIONS_PATH = Path(__file__).parent.parent / "interventions.json"
+if getattr(sys, "frozen", False):
+    _BASE_DIR = Path(sys._MEIPASS)
+else:
+    _BASE_DIR = Path(__file__).parent.parent
+
+_INTERVENTIONS_PATH = _BASE_DIR / "interventions.json"
 
 with open(_INTERVENTIONS_PATH, "r") as f:
     _CACHE = json.load(f)

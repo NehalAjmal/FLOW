@@ -53,7 +53,20 @@ class RealCalendarApi implements CalendarApi {
   Future<Uri> connect() async => Uri.parse(reqStr(await _t.postJson('/calendar/connect'), 'auth_url'));
 
   @override
-  Future<CalendarContext> context() async => CalendarContext.fromJson(await _t.getJson('/calendar/context'));
+  Future<CalendarContext> context() async {
+    final j = await _t.getJson('/calendar/context');
+    // The backend has no stored calendar connection yet and doesn't send `connected`;
+    // treat it as connected only when it actually returned events.
+    // Its events carry start_time + duration_minutes instead of start/end.
+    final events = [
+      for (final e in asJsonList(j['events']))
+        if (e['start'] != null)
+          e
+        else if (dateOrNull(e['start_time']) case final start?)
+          {'title': e['title'], 'start': start.toIso8601String(), 'end': start.add(Duration(minutes: intOrNull(e['duration_minutes']) ?? 0)).toIso8601String()},
+    ];
+    return CalendarContext.fromJson({'connected': events.isNotEmpty, ...j, 'events': events});
+  }
 
   @override
   Future<void> disconnect() => _t.send('DELETE', '/calendar');

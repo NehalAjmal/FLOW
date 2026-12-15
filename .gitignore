@@ -54,3 +54,13 @@ frontend/ios/Flutter/flutter_export_environment.sh
 # ── Runtime artifacts ─────────────────────────────────────
 Backend/ml_models/fatigue.json
 .agent_token
+
+# Beta package (beta/make_beta.py)
+beta_build/
+dist/
+study_outbox.jsonl
+study_sent.json
+flow.db
+
+beta/launcher/FLOW.exe
+beta/launcher/icon.ico

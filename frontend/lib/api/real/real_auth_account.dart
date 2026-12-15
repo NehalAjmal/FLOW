@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import '../../core/json.dart';
 import '../contracts/account_api.dart';
 import '../contracts/auth_api.dart';
@@ -5,6 +7,7 @@ import '../models/auth.dart';
 import '../models/consent.dart';
 import '../models/privacy.dart';
 import '../models/settings.dart';
+import 'export_save.dart';
 import 'http_transport.dart';
 
 class RealAuthApi implements AuthApi {
@@ -12,8 +15,11 @@ class RealAuthApi implements AuthApi {
   final HttpTransport _t;
 
   @override
-  Future<RegisterResult> register(RegisterRequest req) async =>
-      RegisterResult.fromJson(await _t.postJson('/auth/register', body: req.toJson(), auth: false));
+  Future<RegisterResult> register(RegisterRequest req) async {
+    final j = await _t.postJson('/auth/register', body: req.toJson(), auth: false);
+    // The backend doesn't send verification emails yet, so it never asks for one.
+    return RegisterResult.fromJson({'needs_email_verification': false, ...j});
+  }
 
   @override
   Future<void> verifyEmail(String token) => _t.send('POST', '/auth/verify-email', body: {'token': token}, auth: false);
@@ -95,17 +101,44 @@ class RealPauseApi implements PauseApi {
 }
 
 class RealPrivacyApi implements PrivacyApi {
-  RealPrivacyApi(this._t);
+  RealPrivacyApi(this._t, {this.save = saveExport});
   final HttpTransport _t;
+  /// Saves the downloaded export; tests pass their own.
+  final Future<String?> Function(Uint8List bytes, String fileName) save;
 
   @override
   Future<DataSummary> dataSummary() async => DataSummary.fromJson(await _t.getJson('/me/data-summary'));
 
   @override
-  Future<ExportJob> requestExport() async => ExportJob.fromJson(await _t.postJson('/me/data-export'));
+  Future<ExportJob> requestExport() async => _saved(ExportJob.fromJson(await _t.postJson('/me/data-export')));
 
   @override
-  Future<ExportJob> exportStatus(String id) async => ExportJob.fromJson(await _t.getJson('/me/data-export/${Uri.encodeComponent(id)}'));
+  Future<ExportJob> exportStatus(String id) async =>
+      _saved(ExportJob.fromJson(await _t.getJson('/me/data-export/${Uri.encodeComponent(id)}')));
+
+  // Export ids already saved to disk, and where (so polling doesn't save it twice).
+  final Map<String, String> _savedTo = {};
+
+  /// When the export is ready, download it with the login token and save it as a
+  /// file. The screen then shows the saved file's path instead of a server path
+  /// that can't be opened. If saving fails, the job is returned unchanged.
+  Future<ExportJob> _saved(ExportJob job) async {
+    final url = job.downloadUrl;
+    if (job.status != ExportStatus.ready || url == null) return job;
+    var path = _savedTo[job.id];
+    if (path == null) {
+      try {
+        final bytes = await _t.bytes('GET', url, timeout: const Duration(seconds: 60));
+        final day = DateTime.now().toIso8601String().substring(0, 10);
+        path = await save(bytes, 'flow-data-$day.json');
+      } catch (_) {
+        path = null;
+      }
+      if (path == null) return job;
+      _savedTo[job.id] = path;
+    }
+    return ExportJob(id: job.id, status: job.status, downloadUrl: path);
+  }
 
   @override
   Future<void> deleteAccount() => _t.send('DELETE', '/me');
