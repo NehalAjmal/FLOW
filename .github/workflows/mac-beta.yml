@@ -1,0 +1,92 @@
+# Builds the Mac beta zips on GitHub's own Macs, so nobody on the team needs one.
+#
+# Start a build: push a tag that starts with mac-beta-, e.g.
+#   git tag mac-beta-1; git push origin mac-beta-1
+# Each later build needs a new tag name (mac-beta-2, ...).
+#
+# Before the first build, add three secrets in the repository (Settings > Secrets
+# and variables > Actions > New repository secret):
+#   STUDY_URL      the sheet's web app URL (ends in /exec)
+#   STUDY_TOKEN    the TOKEN from the Apps Script
+#   ZIP_PASSWORD   any password; the download is locked with it, because the
+#                  zips contain the token and build downloads can be seen by others
+#
+# Result: Actions > the run > Artifacts > "mac-zips-arm64" (M1-M4 Macs) and
+# "mac-zips-x86_64" (Intel Macs). Each holds mac-zips.zip, locked with ZIP_PASSWORD;
+# inside are FLOW-beta-<code>-mac-<arch>.zip files, one per tester, ready to send.
+name: Mac beta zips
+
+on:
+  push:
+    tags: ["mac-beta-*"]
+
+env:
+  # Mac testers' participant codes (Windows uses P01-P20)
+  MAC_PARTICIPANTS: "P21 P22 P23 P24 P25"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.3"
+          channel: stable
+          cache: true
+
+      - name: Flutter packages
+        working-directory: frontend
+        run: flutter pub get
+
+      - name: Build the zips
+        env:
+          STUDY_URL: ${{ secrets.STUDY_URL }}
+          STUDY_TOKEN: ${{ secrets.STUDY_TOKEN }}
+        run: |
+          if [ -z "$STUDY_URL" ] || [ -z "$STUDY_TOKEN" ]; then
+            echo "::error::Add the STUDY_URL and STUDY_TOKEN secrets first (see the top of this file)."; exit 1
+          fi
+          python beta/make_beta_mac.py --participant $MAC_PARTICIPANTS \
+            --study-url "$STUDY_URL" --study-token "$STUDY_TOKEN" --gemini-key none
+
+      - name: Check the packaged backend starts
+        run: |
+          RES=beta_build/mac/FLOW.app/Contents/Resources
+          PY="$PWD/$RES/runtime/python/bin/python3"
+          DATA=$(mktemp -d)
+          printf 'DATABASE_URL=sqlite:///./flow.db\nJWT_SECRET_KEY=%s\nGEMINI_API_KEY=none\nGOOGLE_CLIENT_ID=none\n' \
+            "$(openssl rand -hex 32)" > "$DATA/.env"
+          export PYTHONPATH="$PWD/$RES/runtime/backend" FLOW_DATA_DIR="$DATA"
+          cd "$DATA"
+          "$PY" -c "import agent.server, ml_models.fatigue_model, cv2, mediapipe; print('agent and camera code load')"
+          "$PY" -m migrations.run_all
+          "$PY" -m uvicorn main:app --host 127.0.0.1 --port 8002 > backend.log 2>&1 &
+          SERVER=$!
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8002/api/ping && break; sleep 1; done
+          curl -sf http://127.0.0.1:8002/api/ping || { cat backend.log; exit 1; }
+          kill $SERVER
+
+      - name: Lock the zips with ZIP_PASSWORD
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          if [ -z "$ZIP_PASSWORD" ]; then echo "::error::Add the ZIP_PASSWORD secret first."; exit 1; fi
+          cd dist && zip -q -P "$ZIP_PASSWORD" ../mac-zips.zip FLOW-beta-*-mac-*.zip
+          echo "ARCH=$(uname -m)" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-zips-${{ env.ARCH }}
+          path: mac-zips.zip
+          retention-days: 3
