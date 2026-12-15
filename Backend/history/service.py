@@ -37,10 +37,12 @@ def session_summary(db: DBSession, s: Session, until: Optional[datetime] = None)
     on_break = sum(
         _minutes_between(b.taken_at, b.ended_at or end) for b in breaks if b.taken_at
     )
-    suggested = (
-        db.query(Intervention)
-        .filter(Intervention.session_id == s.id, Intervention.kind.in_(BREAK_PROMPT_KINDS))
-        .count()
+    # Break prompts count as suggestions, and so does any other prompt that the
+    # person answered by taking a break (otherwise you'd see "1 of 0 breaks").
+    taken_from = {b.intervention_id for b in breaks if b.intervention_id}
+    suggested = sum(
+        1 for p in db.query(Intervention).filter(Intervention.session_id == s.id).all()
+        if p.kind in BREAK_PROMPT_KINDS or p.id in taken_from
     )
     return {
         "session_id": s.id,

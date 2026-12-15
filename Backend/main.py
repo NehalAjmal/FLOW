@@ -17,12 +17,18 @@ from consent.router  import router as consent_router
 from history.router import router as history_router
 from schedules.router import router as schedules_router
 from insights.router import router as insights_router
+from session_control.router import router as session_control_router
+from meta.router import router as meta_router
+from account.router import router as account_router
 
 app = FastAPI(
     title="FLOW API",
     description="AI-Powered Cognitive Alignment System — Team Error 011 — Hacknovate 7.0",
     version="2.0"
 )
+
+import errors
+errors.install(app)            # errors in the contract's {"error": {code, message}} shape
 
 app.add_middleware(
     CORSMiddleware,
@@ -45,6 +51,7 @@ def mount(router, prefix: str = "", **kwargs):
 
 mount(auth_router)                                                   # /auth/*
 mount(session_router,      prefix="/session",      tags=["Session"])
+mount(session_control_router, prefix="/session",   tags=["Session"])   # /session/active, /{id}/state|pause|resume|extend|end
 mount(calendar_router,     prefix="/calendar",     tags=["Calendar"])
 mount(export_router,       prefix="/export",       tags=["Export"])
 mount(user_router,         prefix="/user",         tags=["User"])
@@ -59,6 +66,8 @@ mount(settings_router,     tags=["Settings"])    # /pause, /settings
 mount(history_router,      tags=["History"])     # /sessions, /session/{id}/replay
 mount(schedules_router,    tags=["Schedules"])   # /user/schedules
 mount(insights_router,     tags=["Insights"])    # /user/dashboard, /user/patterns, /user/day, /user/month, /forecast
+mount(meta_router,         tags=["Meta"])        # /flags, /feedback, /changelog
+mount(account_router,      tags=["Auth"])        # /auth/me
 
 # ── Health ────────────────────────────────────────────────────────────────────
 @app.get("/", tags=["Health"])
@@ -68,3 +77,12 @@ def root():
 @app.get("/api/ping", tags=["Health"])
 def ping():
     return {"message": "pong"}
+
+
+# Beta study: send rows from sessions that ended while offline (no-op unless PARTICIPANT_CODE is set).
+import study.upload
+study.upload.flush_in_background()
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=8002)

@@ -12,13 +12,24 @@ DEFAULT_SNOOZE_OPTIONS = [5, 10, 15]
 NEEDS_CONSENT = {"camera_enabled": "camera", "calendar_enabled": "calendar", "llm_enabled": "llm"}
 
 
-def feature_allowed(db: DBSession, user_id: str, feature: str) -> bool:
-    """camera / calendar / llm are on only if the user consented AND left the switch on.
-    Consent is the legal permission; the switch lets them turn it off without revoking it."""
+def feature_allowed(
+    db: DBSession,
+    user_id: str,
+    feature: str,
+) -> bool:
+
     if not has_consent(db, user_id, feature):
         return False
-    return bool(getattr(get_settings(db, user_id), f"{feature}_enabled"))
 
+    row = get_settings(
+        db,
+        user_id,
+        commit=False,
+    )
+
+    return bool(
+        getattr(row, f"{feature}_enabled")
+    )
 
 def settings_out(db: DBSession, user_id: str) -> dict:
     s = get_settings(db, user_id)

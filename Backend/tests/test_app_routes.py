@@ -20,6 +20,10 @@ CONTRACT_PATHS = [
     ("GET", "/admin/privacy-status"), ("POST", "/admin/invites"), ("GET", "/admin/invites"),
     ("DELETE", "/admin/invites/{invite_id}"), ("GET", "/admin/summary"), ("GET", "/admin/trend"),
     ("GET", "/admin/insights"), ("GET", "/admin/strain"), ("GET", "/admin/meeting-window"),
+    ("GET", "/session/active"), ("GET", "/session/{session_id}/state"), ("POST", "/session/{session_id}/pause"),
+    ("POST", "/session/{session_id}/resume"), ("POST", "/session/{session_id}/extend"), ("POST", "/session/{session_id}/end"),
+    ("POST", "/session/{session_id}/stuck"), ("GET", "/intervention/{intervention_id}/explain"),
+    ("GET", "/auth/me"), ("GET", "/flags"), ("POST", "/feedback"), ("GET", "/changelog"),
 ]
 
 

@@ -78,7 +78,7 @@ def test_session_status_without_live_state(db, monkeypatch):
     db.commit()
     st = service.get_session_status(db, "s1")
     assert st["state"] is None and st["focus_score"] is None     # was "deep_work" and 0.0
-    assert st["signals"]["ultradian"] is None                    # was a made-up 0.5
+    assert st["signals"]["ultradian"] == 0.0                    # was a made-up 0.5
     assert st["signals"]["behavioral"] is None
 
 

@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 import uuid
 from datetime import datetime
@@ -21,6 +22,13 @@ class Session(Base):
     start_time: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     end_time:   Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # Persistent session lifecycle
+    paused_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    paused_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    ultradian_pause_offset: Mapped[int] = mapped_column(
+    Integer, nullable=False, default=0, server_default="0"
+    )
+
     focus_score:        Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     self_rated_quality: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
@@ -33,9 +41,9 @@ class Session(Base):
     learned_updates: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)   # learning engine diff
 
     # Relationships
-    user:               Mapped["User"]               = relationship("User",             back_populates="sessions")
+    user:               Mapped["User"] = relationship("User", back_populates="sessions")
     biometric_readings: Mapped[list["BiometricReading"]] = relationship("BiometricReading", back_populates="session", cascade="all, delete-orphan")
-    breaks:             Mapped[list["Break"]]        = relationship("Break",            back_populates="session", cascade="all, delete-orphan")
+    breaks:             Mapped[list["Break"]] = relationship("Break", back_populates="session", cascade="all, delete-orphan")
 
     def __repr__(self) -> str:
         return f"<Session {self.id[:8]} user={self.user_id[:8]} score={self.focus_score}>"

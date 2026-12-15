@@ -2,9 +2,16 @@ from datetime import datetime, timezone
 from typing import Dict, Optional
 from sqlalchemy.orm import Session
 from db_models.consent import ConsentGrant
+from db_models.user import User
 
 CURRENT_POLICY_VERSION = "1.0"
 KNOWN_SCOPES = ["behavior", "camera", "calendar", "llm", "team_aggregate"]
+
+
+def lock_consent_owner(db: Session, user_id: str):
+    """Serialize protected operations for a user without committing."""
+    return (db.query(User).filter(User.id == user_id)
+            .populate_existing().with_for_update().first())
 
 
 def get_user_consent(db: Session, user_id: str) -> Dict[str, dict]:
@@ -42,54 +49,62 @@ def set_user_consent(
     user_id: str,
     scope: str,
     granted: bool,
-    policy_version: Optional[str] = None
+    policy_version: Optional[str] = None,
 ) -> dict:
-    """
-    Sets or updates a consent grant for the given scope.
-    """
+    """Serialize consent updates, including creation of missing grants."""
     if scope not in KNOWN_SCOPES:
         raise ValueError(f"Unknown consent scope: '{scope}'. Allowed: {KNOWN_SCOPES}")
-
     ver = policy_version or CURRENT_POLICY_VERSION
-    grant = db.query(ConsentGrant).filter(
-        ConsentGrant.user_id == user_id,
-        ConsentGrant.scope == scope
-    ).first()
+    try:
+        owner = lock_consent_owner(db, user_id)
+        if owner is None:
+            raise ValueError("User not found")
+        grant = (db.query(ConsentGrant).filter(
+            ConsentGrant.user_id == user_id,
+            ConsentGrant.scope == scope,
+        ).populate_existing().with_for_update().first())
+        now = datetime.now(timezone.utc)
+        if grant is None:
+            grant = ConsentGrant(user_id=user_id, scope=scope,
+                                 granted=granted, policy_version=ver, updated_at=now)
+            db.add(grant)
+        else:
+            grant.granted = granted
+            grant.policy_version = ver
+            grant.updated_at = now
+        db.flush()
+        db.refresh(grant)
+        result = {
+            "granted": bool(grant.granted and grant.policy_version == CURRENT_POLICY_VERSION),
+            "version": grant.policy_version,
+            "timestamp": grant.updated_at.isoformat() if grant.updated_at else now.isoformat(),
+        }
+        if not result["granted"] and scope in ("behavior", "camera", "llm", "calendar"):
+            from db_models.user_settings import UserSettings
+            if scope != "behavior":
+                settings = (db.query(UserSettings).filter_by(user_id=user_id)
+                            .populate_existing().with_for_update().first())
+                if settings is not None:
+                    setattr(settings, f"{scope}_enabled", False)
+            if scope in ("behavior", "camera"):
+                from sessions.service import invalidate_user_live
+                invalidate_user_live(user_id)
+        db.commit()
+        return result
+    except Exception:
+        db.rollback()
+        raise
 
-    now = datetime.now(timezone.utc)
-    if not grant:
-        grant = ConsentGrant(
-            user_id=user_id,
-            scope=scope,
-            granted=granted,
-            policy_version=ver,
-            updated_at=now,
-        )
-        db.add(grant)
-    else:
-        grant.granted = granted
-        grant.policy_version = ver
-        grant.updated_at = now
 
-    db.commit()
-    db.refresh(grant)
-
-    is_valid_version = (grant.policy_version == CURRENT_POLICY_VERSION)
-    return {
-        "granted": bool(grant.granted and is_valid_version),
-        "version": grant.policy_version,
-        "timestamp": grant.updated_at.isoformat() if grant.updated_at else now.isoformat(),
-    }
-
-
-def has_consent(db: Session, user_id: str, scope: str) -> bool:
-    """
-    Helper for enforcement points: returns True iff granted AND matching policy_version.
-    """
-    grant = db.query(ConsentGrant).filter(
-        ConsentGrant.user_id == user_id,
-        ConsentGrant.scope == scope
-    ).first()
-    if not grant:
+def has_consent(db: Session, user_id: str, scope: str, *, lock: bool = False) -> bool:
+    """Check current-policy consent; locking callers must first lock the owner."""
+    if scope not in KNOWN_SCOPES:
         return False
-    return bool(grant.granted and grant.policy_version == CURRENT_POLICY_VERSION)
+    query = db.query(ConsentGrant).filter(
+        ConsentGrant.user_id == user_id,
+        ConsentGrant.scope == scope,
+    )
+    if lock:
+        query = query.populate_existing().with_for_update()
+    grant = query.first()
+    return bool(grant is not None and grant.granted and grant.policy_version == CURRENT_POLICY_VERSION)

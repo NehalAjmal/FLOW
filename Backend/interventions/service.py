@@ -5,6 +5,7 @@
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 
 from db_models.calendar_cache import CalendarCache
@@ -26,14 +27,35 @@ def _aware(dt: Optional[datetime]) -> Optional[datetime]:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def get_settings(db: DBSession, user_id: str) -> UserSettings:
-    """Return the user's settings row, creating it with defaults the first time."""
+def get_settings(
+    db: DBSession,
+    user_id: str,
+    *,
+    commit: bool = True,
+) -> UserSettings:
+
     row = db.get(UserSettings, user_id)
+
     if row is None:
-        row = UserSettings(user_id=user_id, timezone="UTC")
+        row = UserSettings(
+            user_id=user_id,
+            timezone="UTC",
+        )
+
         db.add(row)
-        db.commit()
-        db.refresh(row)
+
+        if commit:
+            try:
+                db.commit()
+                db.refresh(row)
+            except IntegrityError:
+                # Two requests for a new user arrived together (the app asks for /pause and
+                # /settings at once) and the other one created the row first. Use that row.
+                db.rollback()
+                row = db.get(UserSettings, user_id)
+        else:
+            db.flush()
+
     return row
 
 
@@ -62,8 +84,15 @@ def latest_prompt(db: DBSession, user_id: str) -> Optional[Intervention]:
     )
 
 
-def gate_for_user(db: DBSession, user_id: str, now: datetime) -> GateResult:
-    s = get_settings(db, user_id)
+def gate_for_user(
+    db: DBSession,
+    user_id: str,
+    now: datetime,
+    *,
+    commit: bool = True,
+) -> GateResult:
+
+    s = get_settings(db, user_id, commit=commit)
     quiet = (s.quiet_start, s.quiet_end) if s.quiet_start and s.quiet_end else None
     last = latest_prompt(db, user_id)
     snoozed_until = _aware(last.snooze_until) if last and last.response == "snoozed" else None
@@ -79,6 +108,7 @@ def gate_for_user(db: DBSession, user_id: str, now: datetime) -> GateResult:
     )
 
 
+
 def record_intervention(
     db: DBSession,
     session: Session,
@@ -86,8 +116,13 @@ def record_intervention(
     payload: dict,
     focus_score: Optional[float],
     now: datetime,
+    explanation: Optional[dict] = None,
+    *,
+    commit: bool = True,
 ) -> Intervention:
-    """Save a prompt that is about to be shown, and count it on the session."""
+
+    """Persist a prompt and its original decision evidence."""
+
     row = Intervention(
         user_id=session.user_id,
         session_id=session.id,
@@ -97,13 +132,22 @@ def record_intervention(
         action_label=payload.get("action_label"),
         focus_score=focus_score,
         shown_at=now,
+        explanation=explanation,
     )
-    db.add(row)
-    session.interventions_total = (session.interventions_total or 0) + 1
-    db.commit()
-    db.refresh(row)
-    return row
 
+    db.add(row)
+
+    session.interventions_total = (
+        session.interventions_total or 0
+    ) + 1
+
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()
+
+    return row
 
 # ── Task 2: responses ─────────────────────────────────────
 

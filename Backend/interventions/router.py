@@ -89,6 +89,8 @@ def read(
     s = service.get_settings(db, current_user.id)
     out["delivery_mode"] = s.delivery_mode or "advisory"     # how the app should show it
     out["suggested_break_sec"] = s.break_length_sec or 300   # the user's chosen break length
+    from session_control.service import short_reason
+    out["short_reason"] = short_reason(out["type"])      # one line for the toast
     return out
 
 
@@ -138,3 +140,30 @@ def report(
     _clear_live(row.session_id)
     threshold = on_response(db, current_user.id, "reported")
     return _out(row, threshold)
+
+@router.get("/{intervention_id}/explain")
+def explain_intervention(
+    intervention_id: str,
+    detail: Literal["short", "full"] = "short",
+    db: DBSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = _load(
+        db,
+        intervention_id,
+        current_user
+    )
+
+    if row.explanation is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Explanation not available"
+        )
+
+    from session_control.service import app_explanation
+    return {
+        "intervention_id": row.id,
+        **row.explanation,
+        # the same snapshot in the shape the app's "Why?" sheet reads
+        **app_explanation(row.kind, row.explanation, detail),
+    }

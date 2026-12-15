@@ -8,6 +8,10 @@
 from datetime import datetime, timezone
 from statistics import mean
 from typing import List, Optional
+from sessions.lifecycle import (
+    total_paused_seconds,
+    current_ultradian_seconds,
+)
 
 from sqlalchemy.orm import Session as DBSession
 
@@ -37,12 +41,26 @@ def _tick_time(entry: dict) -> Optional[datetime]:
     return _aware(datetime.fromisoformat(at)) if at else None
 
 
-def active_break(db: DBSession, session_id: str) -> Optional[Break]:
-    return (
-        db.query(Break)
-        .filter(Break.session_id == session_id, Break.taken.is_(True), Break.ended_at.is_(None))
-        .first()
+def active_break(
+    db: DBSession,
+    session_id: str,
+    *,
+    lock: bool = False,
+) -> Optional[Break]:
+
+    query = db.query(Break).filter(
+        Break.session_id == session_id,
+        Break.taken.is_(True),
+        Break.ended_at.is_(None),
     )
+
+    if lock:
+        query = (
+            query.populate_existing()
+            .with_for_update()
+        )
+
+    return query.first()
 
 
 def user_on_break(db: DBSession, user_id: str) -> bool:
@@ -87,9 +105,21 @@ def restoration_from(dev_before: float, dev_after: float) -> float:
 # ── start / end ───────────────────────────────────────────
 
 def start_break(db: DBSession, session: Session, intervention_id: Optional[str], now: datetime) -> Break:
+
+    session = (
+        db.query(Session)
+        .filter(Session.id == session.id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+
+    if session is None:
+        raise BreakError("session not found")
+
     if session.end_time is not None:
         raise BreakError("session has ended")
-    if active_break(db, session.id):
+    if active_break(db, session.id, lock = True):
         raise BreakError("a break is already running")
 
     suggested_at = None
@@ -98,6 +128,13 @@ def start_break(db: DBSession, session: Session, intervention_id: Optional[str],
         if prompt is None or prompt.session_id != session.id:
             raise BreakError("intervention does not belong to this session")
         suggested_at = prompt.shown_at
+
+    cycle_snapshot = current_ultradian_seconds(
+        db,
+        session,
+        now=now,
+        lock=True,
+    )
 
     before = ticks_before(session.signal_log or [], now)
     row = Break(
@@ -108,6 +145,7 @@ def start_break(db: DBSession, session: Session, intervention_id: Optional[str],
         taken_at=now,
         keystrokes_before=mean(e.get("keystrokes", 0) for e in before) if before else None,
         switches_before=mean(e.get("switches", 0) for e in before) if before else None,
+        ultradian_elapsed_at_start=cycle_snapshot,
     )
     db.add(row)
     db.commit()
@@ -115,15 +153,57 @@ def start_break(db: DBSession, session: Session, intervention_id: Optional[str],
     return row
 
 
-def end_break(db: DBSession, row: Break, actual_minutes: Optional[int], now: datetime) -> Break:
+
+def end_break(
+    db: DBSession,
+    row: Break,
+    actual_minutes: Optional[int],
+    now: datetime,
+    *,
+    commit: bool = True,
+) -> Break:
+
+    session = (
+        db.query(Session)
+        .filter(Session.id == row.session_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+
+    if session is None:
+        raise BreakError("session not found")
+
+    if session.end_time is not None:
+        raise BreakError("session has ended")
+
+    db.refresh(row, with_for_update=True)
+
     if row.ended_at is not None:
         raise BreakError("break already ended")
+
     row.ended_at = now
+
     if actual_minutes is not None:
         row.duration_actual_min = actual_minutes
     else:
-        row.duration_actual_min = round((now - _aware(row.taken_at)).total_seconds() / 60)
-    db.commit()
+        row.duration_actual_min = max(
+            0,
+            round(
+                (now - _aware(row.taken_at)).total_seconds() / 60
+            ),
+        )
+
+    session.ultradian_pause_offset = total_paused_seconds(
+        session,
+        now=now,
+    )
+
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+
     return row
 
 

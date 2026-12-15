@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session as DBSession
 from auth.dependencies import get_current_user
 from db_models.base import get_db
 from db_models.user import User
-from consent.service import has_consent
+from consent.service import has_consent, lock_consent_owner
 from interventions.service import get_settings, _aware
 from settings_app.service import NEEDS_CONSENT, settings_out
 
@@ -125,12 +125,13 @@ def update_settings(
     db: DBSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    s = get_settings(db, current_user.id)
+    lock_consent_owner(db, current_user.id)
+    s = get_settings(db, current_user.id, commit=False)
     sent = payload.model_fields_set        # the fields the client actually sent
 
     # The server enforces consent: a switch can't be turned on without it.
     for field, scope in NEEDS_CONSENT.items():
-        if getattr(payload, field) is True and not has_consent(db, current_user.id, scope):
+        if getattr(payload, field) is True and not has_consent(db, current_user.id, scope, lock=True):
             raise HTTPException(status_code=403, detail=f"{scope}_consent_required")
 
     if payload.timezone is not None:
@@ -153,5 +154,8 @@ def update_settings(
         if value is not None:
             setattr(s, field, value)
 
+    if payload.camera_enabled is False:
+        from sessions.service import invalidate_user_live
+        invalidate_user_live(current_user.id)
     db.commit()
     return settings_out(db, current_user.id)
