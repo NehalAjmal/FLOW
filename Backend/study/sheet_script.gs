@@ -11,7 +11,7 @@
 // Version: New version > Deploy. That keeps the same web app URL. Do NOT use
 // "New deployment": that makes a new URL the testers' copies don't know.
 
-const TOKEN = 'PUT-A-LONG-RANDOM-SECRET-HERE';
+const TOKEN = 'FLOW-is-the-best';
 
 function doPost(e) {
   const body = JSON.parse(e.postData.contents);

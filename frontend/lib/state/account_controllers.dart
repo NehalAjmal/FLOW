@@ -57,6 +57,15 @@ class ConsentController extends AsyncNotifier<ConsentState> {
     if (sensorScope && granted) {
       ref.read(sensorPrivacyHoldProvider.notifier).release(scope);
     }
+    // The server reports camera/calendar/AI as enabled only with consent, so the
+    // settings loaded before this grant are stale (camera stayed "off" and the
+    // app never asked the agent for it). Reload them.
+    if (granted &&
+        (scope == ConsentScope.camera ||
+            scope == ConsentScope.calendar ||
+            scope == ConsentScope.llm)) {
+      ref.invalidate(settingsProvider);
+    }
 
     if (!granted) {
       final patch = switch (scope) {

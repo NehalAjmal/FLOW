@@ -62,4 +62,16 @@ def test_camera_start_exception_is_reported(monkeypatch):
 
 
 def test_reply_comes_before_the_app_gives_up():
-    assert server.CAMERA_WAIT < 8            # real_agent.dart waits 8 s for a reply
+    # real_agent.dart waits 30 s for the set_camera reply. Loading OpenCV and
+    # MediaPipe the first time can take ~10 s on top of the wait for a picture.
+    assert server.CAMERA_WAIT + 12 < 30
+
+
+def test_slow_first_load_still_turns_the_camera_on(monkeypatch):
+    def slow_load():
+        time.sleep(0.5)                      # stands in for importing OpenCV + MediaPipe
+        return lambda: SlowCamera(delay=0.2)
+    monkeypatch.setattr(server, "_load_camera", slow_load)
+    s = Sensors()
+    s.set_camera(True)
+    assert s.camera_active() and s.camera_error is None

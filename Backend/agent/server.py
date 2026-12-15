@@ -15,7 +15,25 @@ from .tracker import KeystrokeTracker, WindowTracker
 DISPLAY = {'development':'editor','terminal':'terminal','browser':'browser',
            'communication':'chat','productivity':'docs'}
 
-CAMERA_WAIT = 6     # seconds; the app waits 8 for a reply
+CAMERA_WAIT = 8     # seconds for the first picture, after the camera code is loaded
+                    # (the app waits up to 30 s for the reply to set_camera)
+
+
+def _load_camera():
+    """Import the camera code (OpenCV + MediaPipe). The first import can take 5-15 s
+    on a laptop, which used to use up the app's whole wait before the webcam was
+    even opened. The agent now does it once in the background at start-up."""
+    from ml_models.fatigue_model import FatigueService
+    return FatigueService
+
+
+def _preload_camera():
+    t0 = time.monotonic()
+    try:
+        _load_camera()
+        print(f'FLOW camera: code loaded in {time.monotonic()-t0:.1f}s', flush=True)
+    except Exception as e:
+        print(f'FLOW camera: code failed to load: {e!r}', flush=True)
 
 
 class Sensors:
@@ -36,17 +54,20 @@ class Sensors:
         whether the camera really works. Never raises: a camera problem must not
         drop the whole sensor connection."""
         if on:
+            t0 = time.monotonic()
             try:
                 if self.camera is None:
-                    from ml_models.fatigue_model import FatigueService
-                    self.camera = FatigueService()
+                    self.camera = _load_camera()()
                 self.camera.start()
             except Exception as e:
                 self.camera_error = f"camera could not start: {e!r}"
                 print(f"FLOW camera: {self.camera_error}", flush=True)
                 return
-            self.camera.wait_ready(CAMERA_WAIT)
+            got_frame = self.camera.wait_ready(CAMERA_WAIT)
             self.camera_error = self.camera.error
+            if not self.camera_error:
+                print(f"FLOW camera: {'on' if got_frame else 'still starting'} after "
+                      f"{time.monotonic()-t0:.1f}s", flush=True)
             return
         self.camera_error = None
         if self.camera is not None:
@@ -230,4 +251,6 @@ class AgentServer:
                          max_size=4096,max_queue=4,ping_interval=10,ping_timeout=10):
             self.new_code()
             print('FLOW agent listening on ws://127.0.0.1:8765',flush=True)
+            import threading
+            threading.Thread(target=_preload_camera, daemon=True).start()
             await asyncio.Future()

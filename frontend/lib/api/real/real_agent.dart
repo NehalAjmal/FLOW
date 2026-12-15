@@ -119,7 +119,7 @@ class RealLocalAgentApi implements LocalAgentApi {
     _events.add(const AgentStatusEvent(AgentStatus.offline));
   }
 
-  Future<AgentStatus> _command(Json message) {
+  Future<AgentStatus> _command(Json message, {Duration wait = const Duration(seconds: 8)}) {
     final generation = _generation;
     final operation = _queue.then((_) async {
       if (generation != _generation) throw StateError('Agent disconnected.');
@@ -131,7 +131,7 @@ class RealLocalAgentApi implements LocalAgentApi {
       _reply = reply;
       try {
         ch.sink.add(jsonEncode(message));
-        final status = await reply.future.timeout(const Duration(seconds: 8));
+        final status = await reply.future.timeout(wait);
         if (status.connection == AgentConnection.disconnected) {
           throw StateError('Agent rejected command or disconnected.');
         }
@@ -174,7 +174,10 @@ class RealLocalAgentApi implements LocalAgentApi {
   @override
   Future<void> setCamera(bool on) async {
     if (on && _session != null && _cameraFailedFor == _session) return;
-    final status = await _command({'type': 'set_camera', 'on': on});
+    // Turning the camera on loads OpenCV and MediaPipe and opens the webcam, which
+    // can take well over 8 seconds on the first try; the agent answers within ~20 s.
+    final status = await _command({'type': 'set_camera', 'on': on},
+        wait: const Duration(seconds: 30));
     if (status.cameraOn == on) return;
     if (on) {
       // No camera, camera busy, or blocked by Windows privacy settings: keep
