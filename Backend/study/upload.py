@@ -24,6 +24,7 @@
 
 import hashlib
 import json
+import os
 import sys
 import threading
 import time
@@ -43,8 +44,11 @@ from db_models.session import Session
 from history.service import session_summary
 from insights.service import NUDGE_LINE_SCORE
 
-OUTBOX = Path(__file__).resolve().parent.parent / "study_outbox.jsonl"
-SENT = Path(__file__).resolve().parent.parent / "study_sent.json"
+# Next to the backend, except on a Mac, where the app bundle can be read-only and
+# the launcher points FLOW_DATA_DIR at ~/Library/Application Support/FLOW.
+_DATA = Path(os.environ.get("FLOW_DATA_DIR") or Path(__file__).resolve().parent.parent)
+OUTBOX = _DATA / "study_outbox.jsonl"
+SENT = _DATA / "study_sent.json"
 TICK_MIN = 0.5            # the agent sends one tick every 30 s
 SYNC_MINUTES = 5          # how often the background sync runs
 ABANDON_MINUTES = 30      # an open session with no activity for this long was left, not live

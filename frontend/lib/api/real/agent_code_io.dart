@@ -5,10 +5,22 @@ import 'dart:io';
 /// its current pairing code there. When that file exists, the app pairs by
 /// itself instead of asking the person to copy the code from a console they
 /// cannot see. Without the file (a developer run), nothing changes.
+///
+/// On a Mac the launcher (beta/mac/launcher.sh) uses
+/// ~/Library/Application Support/FLOW/agent_code.txt instead.
 Future<String?> readAgentCode() async {
-  final base = Platform.environment['LOCALAPPDATA'];
-  if (base == null || base.isEmpty) return null;
-  final file = File('$base${Platform.pathSeparator}FLOW${Platform.pathSeparator}agent_code.txt');
+  final env = Platform.environment;
+  final String path;
+  if (Platform.isMacOS) {
+    final home = env['HOME'];
+    if (home == null || home.isEmpty) return null;
+    path = '$home/Library/Application Support/FLOW/agent_code.txt';
+  } else {
+    final base = env['LOCALAPPDATA'];
+    if (base == null || base.isEmpty) return null;
+    path = '$base${Platform.pathSeparator}FLOW${Platform.pathSeparator}agent_code.txt';
+  }
+  final file = File(path);
   try {
     if (!await file.exists()) return null;
     final code = (await file.readAsString()).trim();

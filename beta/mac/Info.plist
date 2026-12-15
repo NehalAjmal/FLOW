@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>FLOW</string>
+	<key>CFBundleDisplayName</key>
+	<string>FLOW</string>
+	<key>CFBundleIdentifier</key>
+	<string>dev.flow.beta</string>
+	<key>CFBundleExecutable</key>
+	<string>FLOW</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0-beta</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<!-- The sensor agent runs inside this app, so macOS asks for these in FLOW's name. -->
+	<key>NSCameraUsageDescription</key>
+	<string>FLOW estimates eye openness on this Mac (only if you turn the camera on). No images leave your computer.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>FLOW shows an alert if it cannot start.</string>
+</dict>
+</plist>
